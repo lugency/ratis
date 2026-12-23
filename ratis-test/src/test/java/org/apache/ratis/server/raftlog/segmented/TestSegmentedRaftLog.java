@@ -909,6 +909,7 @@ public class TestSegmentedRaftLog extends BaseTest {
     final StateMachine.DataApi data = mock(StateMachine.DataApi.class);
     final CompletableFuture<Void> flushFuture = new CompletableFuture<>();
     when(sm.data()).thenReturn(data);
+    // The async log flush cannot complete until the future returned by data.flush() completes.
     when(data.flush(anyLong())).thenReturn(flushFuture);
 
     try (SegmentedRaftLog raftLog = SegmentedRaftLog.newBuilder()
@@ -922,10 +923,11 @@ public class TestSegmentedRaftLog extends BaseTest {
       final CompletableFuture<Long> f0;
       final CompletableFuture<Long> f1;
       try {
+        // Neither entry carries state machine data, so the worker skips data.write() but still calls data.flush().
         f0 = raftLog.appendEntry(prepareLogEntry(0, 0, null, false));
         f1 = raftLog.appendEntry(prepareLogEntry(0, 1, null, false));
 
-        // The worker finishes the first WriteLog task before starting the second flush.
+        // A call to flush(1) confirms that the worker has already called done() for entry 0.
         verify(data, timeout(5000)).flush(1L);
         assertEquals(RaftLog.INVALID_LOG_INDEX, raftLog.getFlushIndex());
         assertFalse(f0.isDone(), "The first log entry should not complete before flush");
