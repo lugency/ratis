@@ -168,11 +168,6 @@ class SegmentedRaftLogWorker {
   private final SegmentedRaftLogMetrics raftLogMetrics;
   private final ByteBuffer writeBuffer;
 
-  /**
-   * The number of entries that have been written into the SegmentedRaftLogOutputStream but
-   * has not been flushed.
-   */
-  private int pendingFlushNum = 0;
   /** the index of the last entry that has been written */
   private long lastWrittenIndex;
   private volatile int flushBatchSize = 0;
@@ -277,7 +272,6 @@ class SegmentedRaftLogWorker {
     lastWrittenIndex = lastSnapshotIndex;
     flushIndex.setUnconditionally(lastSnapshotIndex, infoIndexChange);
     safeCacheEvictIndex.setUnconditionally(lastSnapshotIndex, infoIndexChange);
-    pendingFlushNum = 0;
   }
 
   @Override
@@ -376,10 +370,11 @@ class SegmentedRaftLogWorker {
   private boolean shouldFlush() {
     if (out == null) {
       return false;
-    } else if (pendingFlushNum >= forceSyncNum) {
-      return true;
     }
-    return pendingFlushNum > 0 && !(queue.peek() instanceof WriteLog);
+
+    final long pendingFlushNum = getPendingFlushNum();
+    return pendingFlushNum >= forceSyncNum ||
+        (pendingFlushNum > 0 && !(queue.peek() instanceof WriteLog));
   }
 
   private void flushIfNecessary() throws IOException {
@@ -393,7 +388,7 @@ class SegmentedRaftLogWorker {
         if (stateMachineDataPolicy.isSync()) {
           stateMachineDataPolicy.getFromFuture(f, () -> this + "-flushStateMachineData");
         }
-        flushBatchSize = (int)(lastWrittenIndex - flushIndex.get());
+        flushBatchSize = (int)getPendingFlushNum();
         if (unsafeFlush) {
           // unsafe-flush: call updateFlushedIndexIncreasingly() without waiting the underlying FileChannel.force(..).
           unsafeFlushOutStream();
@@ -444,12 +439,11 @@ class SegmentedRaftLogWorker {
 
   private void updateFlushedIndexIncreasingly(long index) {
     flushIndex.updateIncreasingly(index, traceIndexChange);
-    postUpdateFlushedIndex(Math.toIntExact(lastWrittenIndex - index));
+    postUpdateFlushedIndex();
     writeTasks.updateIndex(index);
   }
 
-  private void postUpdateFlushedIndex(int count) {
-    pendingFlushNum = count;
+  private void postUpdateFlushedIndex() {
     Optional.ofNullable(submitUpdateCommitEvent).ifPresent(Runnable::run);
   }
 
@@ -580,7 +574,6 @@ class SegmentedRaftLogWorker {
           "lastWrittenIndex == %s, entry == %s", lastWrittenIndex, entry);
       out.write(entry);
       lastWrittenIndex = entry.getIndex();
-      pendingFlushNum++;
       flushIfNecessary();
     }
 
@@ -663,7 +656,7 @@ class SegmentedRaftLogWorker {
       final File openFile = getFile(LogSegmentStartEnd.valueOf(newStartIndex));
       Preconditions.assertTrue(!openFile.exists(), "open file %s exists for %s",
           openFile, name);
-      Preconditions.assertTrue(pendingFlushNum == 0);
+      Preconditions.assertTrue(getPendingFlushNum() == 0);
       allocateSegmentedRaftLogOutputStream(openFile, false);
       Preconditions.assertTrue(openFile.exists(), "Failed to create file %s for %s",
           openFile.getAbsolutePath(), name);
@@ -734,7 +727,7 @@ class SegmentedRaftLogWorker {
       }
       flushIndex.setUnconditionally(lastWrittenIndex, infoIndexChange);
       safeCacheEvictIndex.setUnconditionally(lastWrittenIndex, infoIndexChange);
-      postUpdateFlushedIndex(0);
+      postUpdateFlushedIndex();
     }
 
     @Override
@@ -755,6 +748,10 @@ class SegmentedRaftLogWorker {
 
   long getFlushIndex() {
     return flushIndex.get();
+  }
+
+  private long getPendingFlushNum() {
+    return lastWrittenIndex - flushIndex.get();
   }
 
   long getSafeCacheEvictIndex() {
